@@ -82,6 +82,7 @@ def tool(name: str = None, description: str = "", parameters: dict = None, categ
                 "properties": {},
                 "required": [],
             },
+            "category": category,
         }
         func._tool_meta = meta
         return func

@@ -850,3 +850,264 @@ The HTML report is a self-contained page with:
 | 🟡 **Hard target** (defense.com) | 1-4 hours | 2-10, but high quality | Maybe (via chaining) | "Clever attack chain, hidden risk" |
 
 **Key Takeaway:** PHANTOM finds what you point it at. The quality of results depends on target complexity. Simple targets yield many obvious findings. Hard targets may yield few findings — but the ones it finds will be the ones that matter, found through passive recon and lateral thinking (LLM correlation across services).
+
+---
+
+## New Capabilities: Crawling, Auth, Scope, Auto-Pivot
+
+PHANTOM now includes four major features that address the gaps discussed earlier. Here is exactly how each works.
+
+### 4. Authenticated Testing
+
+**Problem:** PHANTOM previously could not log in to targets. Many vulnerabilities are only visible behind authentication.
+
+**Solution:** The `AuthManager` supports 5 auth types and prompts the user (or accepts CLI flags or config).
+
+**Example — CLI with bearer token:**
+```bash
+phantom scan admin.dashboard.com --auth-bearer "eyJhbGciOiJIUzI1NiIs..."
+```
+
+**Example — CLI with form login:**
+```bash
+phantom scan internal.corp.com --auth-form \
+  --username admin \
+  --password "P@ssw0rd!" \
+  --login-url "https://internal.corp.com/login"
+```
+
+**Example — Interactive prompt (no flags):**
+```
+  PHANTOM Authentication Required
+  ========================================
+  Target: internal.corp.com
+  Select auth type:
+    1. Form login (username/password)
+    2. Bearer token (JWT)
+    3. API key (header)
+    4. Cookie (session cookie)
+    5. HTTP Basic Auth
+    6. Skip auth (test without login)
+
+  Choice (1-6): 1
+  Username: admin
+  Password: ********
+  Login URL (e.g., https://target.com/login): https://internal.corp.com/login
+```
+
+**What happens after auth:**
+```
+[orchestrator] Authenticated to internal.corp.com
+[crawler] Starting authenticated crawl
+[crawler] Using auth headers: ['Authorization']
+[crawler] Discovered pages hidden behind login:
+  → /dashboard         → 200 (admin dashboard)
+  → /users             → 200 (user list with PII)
+  → /settings          → 200 (app config, API keys visible)
+  → /admin/backup      → 200 (database download button)
+  → /api/internal/v1   → 200 (internal API docs)
+
+These pages would have returned 302/401 without authentication.
+PHANTOM found 12 total pages (vs 4 unauthenticated) — 3x more
+attack surface discovered.
+```
+
+### 5. Full Web Crawling
+
+**Problem:** PHANTOM only fetched the homepage. It missed hidden pages, forms, API endpoints, and sensitive file exposures.
+
+**Solution:** `CrawlerAgent` recursively crawls every reachable page, extracts forms, JS files, and classifies endpoints by type.
+
+**How it works step by step:**
+
+```
+[crawler] Starting crawl of https://example.com (depth=3, max_pages=100)
+[crawler]   [0/3] https://example.com/
+[crawler]   [1/3] https://example.com/login
+[crawler]   [1/3] https://example.com/about
+[crawler]   [1/3] https://example.com/contact
+[crawler]   [2/3] https://example.com/login (POST form: username, password)
+[crawler]   [2/3] https://example.com/wp-admin
+[crawler]   [2/3] https://example.com/wp-content/uploads/
+[crawler]   [3/3] https://example.com/.git/config       ← CRITICAL!
+[crawler]   [3/3] https://example.com/backup/db.sql      ← CRITICAL!
+[crawler] Crawl complete: 34 pages, 8 forms, 3 JS files
+```
+
+**What gets classified and stored in Knowledge Graph:**
+
+| Endpoint Type | Example | Severity If Found |
+|--------------|---------|------------------|
+| `login` | /login, /signin | — |
+| `admin` | /admin, /dashboard | HIGH |
+| `api` | /api/v1/users | — |
+| `cms_admin` | /wp-admin, /administrator | HIGH |
+| `upload` | /upload, /file-upload | MEDIUM |
+| `git_exposure` | /.git/config | CRITICAL |
+| `backup` | /backup/db.sql | CRITICAL |
+| `env_exposure` | /.env, .env.example | CRITICAL |
+| `sitemap` | /sitemap.xml | — |
+| `search` | /search, /query | MEDIUM (SQLi potential) |
+
+Each discovered form is parsed with all input fields:
+```json
+{
+  "action": "https://example.com/login",
+  "method": "POST",
+  "inputs": [
+    {"name": "username", "type": "text", "required": true},
+    {"name": "password", "type": "password", "required": true},
+    {"name": "csrf_token", "type": "hidden", "required": false}
+  ],
+  "has_password": true
+}
+```
+
+When login forms are found, PHANTOM **schedules an authenticated crawl** automatically if credentials were provided.
+
+### 6. Scope Enforcement
+
+**Problem:** PHANTOM tested everything it found. If it discovered `admin.evil-target.com` as a subdomain, it would scan it — potentially testing out-of-scope assets.
+
+**Solution:** `ScopeEnforcer` checks every target, action, and finding against user-defined scope rules before execution.
+
+**CLI examples:**
+
+```bash
+# Only test these specific domains
+phantom scan corp.com --scope-domains "corp.com,app.corp.com,api.corp.com"
+
+# Only test these CIDR ranges
+phantom scan 10.0.0.0/16 --scope-cidrs "10.0.0.0/24,10.0.1.0/24" --exclude-ips "10.0.0.1,10.0.0.2"
+
+# Strict mode: ONLY targets in allowed_domains/allowed_cidrs are tested
+phantom scan example.com --strict-scope --scope-domains "example.com"
+```
+
+**Or in config file:**
+```yaml
+scope:
+  allowed_domains:
+    - target-company.com
+    - app.target-company.com
+  allowed_cidrs:
+    - 203.0.113.0/24
+  excluded_domains:
+    - owasp.org
+    - third-party-cdn.com
+  excluded_ips:
+    - 203.0.113.1
+  strict_mode: true
+```
+
+**What happens when something is out of scope:**
+
+```
+[crawler] Discovered page: https://third-party-cdn.com/jquery.js
+[scope] Blocked action crawl_15 -> third-party-cdn.com: Domain not in allowed_domains
+[scope] Excluded out-of-scope target: admin.owasp.org
+
+[recon] DNS found subdomain: admin.evil-target.com (10.0.0.99)
+[scope] Blocked action pivot_3 -> admin.evil-target.com: Domain not in allowed_domains
+[scope] Excluded out-of-scope target: admin.evil-target.com
+
+[planner] Could not schedule db_enum on 10.0.99.99: IP not in any allowed_cidrs
+```
+
+Scope is enforced at **three levels**:
+1. **Action dispatch** — before executing, each action's target is checked
+2. **Planner** — new actions from dynamic re-plan are filtered
+3. **Findings** — any finding referencing an out-of-scope target is excluded from the report
+
+### 7. Auto-Pivot to Discovered Subdomains
+
+**Problem:** When Recon discovered `admin.target.com`, PHANTOM logged it but never scanned it. The user had to manually re-run against the new target.
+
+**Solution:** The Planner now automatically injects full engagements for discovered subdomains.
+
+**How it looks in action:**
+
+```
+[recon] DNS enumeration on example.com
+  → www.example.com           → 93.184.216.34 (in scope)
+  → admin.example.com         → 10.0.0.5      (in scope)
+  → api.example.com           → 10.0.0.6      (in scope)
+  → dev.example.com           → 10.0.0.7      (out of scope - excluded)
+
+[planner] Auto-pivot: discovered subdomain admin.example.com (10.0.0.5)
+[planner] Auto-pivot: discovered subdomain api.example.com (10.0.0.6)
+[planner] Skipping dev.example.com: out of scope
+
+NEW actions injected into plan:
+  [pending] recon: active_recon -> admin.example.com  [after passive_recon_1]
+  [pending] recon: active_recon -> api.example.com     [after passive_recon_1]
+```
+
+Each pivoted target gets its own full engagement pipeline:
+```
+admin.example.com:
+  → nmap scan → ports open (80, 443, 8080)
+  → web tech detect
+  → crawl admin.example.com
+  → nuclei vuln scan
+  → exploit attempt
+
+api.example.com:
+  → nmap scan → ports open (443, 3000)
+  → web tech detect → Express.js
+  → crawl api.example.com
+  → nuclei vuln scan
+  → exploit attempt
+```
+
+**CT Log discovery also triggers pivots:**
+
+```
+[recon] Certificate Transparency logs
+  → Found subdomains from CT logs:
+    • jenkins.hard-target.com     → 203.0.113.50 (IN SCOPE)
+    • grafana.hard-target.com     → 203.0.113.50 (IN SCOPE)
+
+[planner] Auto-pivot: CT log subdomain jenkins.hard-target.com
+[planner] Auto-pivot: CT log subdomain grafana.hard-target.com
+```
+
+**Safety:** Pivoted targets are still checked against the ScopeEnforcer. Out-of-scope targets are silently skipped.
+
+### Combined Example: Full Authenticated Crawl with Scope
+
+```
+Command:
+  phantom scan staging.internal.com \
+    --auth-bearer "eyJhbGciOiJIUzI1NiIs..." \
+    --scope-domains "staging.internal.com,api.internal.com" \
+    --export-html
+
+What happens:
+
+1. ScopeEnforcer checks: staging.internal.com → ALLOWED
+2. AuthManager stores bearer token for staging.internal.com
+3. Initial plan generated (7 actions)
+4. Passive recon:
+   → DNS finds: admin.staging.internal.com (in scope, auto-pivot)
+   → DNS finds: staging.internal.com (already in scope)
+   → CT logs find: jenkins.internal.com → NOT in scope → blocked by ScopeEnforcer
+5. Active recon on staging.internal.com:
+   → Ports: 80, 443, 8080, 3000
+   → Crawl scheduled for each web port
+6. Crawl (unauthenticated) on port 443:
+   → 5 pages found (all public)
+   → 2 login forms detected!
+   → Planner: login forms found → scheduling authenticated crawl
+7. Crawl (authenticated):
+   → AuthManager provides: Bearer token
+   → 42 pages found (37 behind auth!)
+   → Critical: /admin/config exposes DB credentials
+   → Critical: /api/internal/v2 has no CSRF protection
+8. ScopeEnforcer filters all findings:
+   → Only findings for staging.internal.com and api.internal.com kept
+9. Report generated with all findings + scope summary
+
+Result: 37 authenticated pages (vs 5 unauthenticated),
+        8 findings (4 behind auth), 0 out-of-scope violations
+```

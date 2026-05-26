@@ -29,24 +29,64 @@ llm:
     max_tokens: 8192
 
 scope:
-  include_bruteforce: false
-  max_hosts: 10
-  safe_mode: true
-  protocols:
-    - tcp
-  ports:
+  # Allowed domains (empty = allow all not explicitly excluded)
+  allowed_domains: []
+  # Allowed CIDR ranges (empty = allow all)
+  allowed_cidrs: []
+  # Explicitly excluded domains/IPs
+  excluded_domains: []
+  excluded_ips: []
+  # Whitelist ports to test (empty = test all common ports)
+  allowed_ports:
+    - 21
+    - 22
+    - 23
+    - 25
+    - 53
     - 80
     - 443
-    - 22
-    - 21
-    - 3306
-    - 5432
-    - 3389
     - 445
     - 139
+    - 389
+    - 1433
+    - 3306
+    - 3389
+    - 5432
+    - 6379
     - 8080
     - 8443
+    - 9000
     - 9090
+    - 27017
+  # Strict mode: if true, ONLY targets in allowed_domains/allowed_cidrs are tested
+  strict_mode: false
+  # Crawl settings
+  crawl_max_depth: 3
+  crawl_max_pages: 100
+  # Bruteforce
+  include_bruteforce: false
+  # Quick mode (skip crawl, skip exploitation)
+  quick: false
+
+auth:
+  # Auth type: none, form_login, bearer_token, api_key, cookie, basic_auth
+  type: none
+  # Target domain this auth applies to
+  target: ""
+  # Form login
+  username: ""
+  password: ""
+  login_url: ""
+  username_field: username
+  password_field: password
+  success_indicator: logout
+  # Bearer token
+  token: ""
+  # API key
+  key_name: "X-API-Key"
+  key_value: ""
+  # Cookie
+  cookie: ""
 
 storage:
   memory_path: ~/.phantom/memory.db
@@ -59,6 +99,14 @@ agents:
     passive_first: true
     dns_bruteforce: false
     shodan_api_key: ""
+
+  crawler:
+    enabled: true
+    max_depth: 3
+    max_pages: 100
+    respect_robots: true
+    extract_js: true
+    auto_auth: true
 
   vuln_analyst:
     enabled: true
